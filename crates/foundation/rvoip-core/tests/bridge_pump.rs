@@ -4549,3 +4549,791 @@ async fn bridge_still_refuses_amr_wb_without_a_negotiated_payload_type() {
         Err(RvoipError::UnsupportedCodec(codec)) if codec == "AMR-WB"
     ));
 }
+
+// =====================================================================
+// Dual-leg transcription (spec v1 first slice)
+// =====================================================================
+
+mod dual_transcription_tests {
+    use super::*;
+    use chrono::Utc;
+    use rvoip_core::transcription::{
+        CallAssignmentSource, CurrentAssignment, DualTranscriptionService, MapAssignmentSource,
+        RunState, StartErrorCode, StartOutcome, StartRequest, TranscriptionEvent,
+        TranscriptionEventSink,
+    };
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::sync::Mutex as StdMutex;
+    use tokio::sync::Notify;
+
+    // --- deterministic scripted ASR -------------------------------------
+
+    struct ScriptedStream {
+        #[allow(dead_code)]
+        connection: ConnectionId,
+        results: StdMutex<VecDeque<AsrResult>>,
+        notify: Notify,
+        closed_notify: Notify,
+        closed: AtomicBool,
+        fail_next: AtomicBool,
+        fail_push: AtomicBool,
+        block_push: AtomicBool,
+        push_entered: AtomicBool,
+        push_release: Notify,
+        pushes: AtomicUsize,
+    }
+
+    impl ScriptedStream {
+        fn new(connection: ConnectionId) -> Arc<Self> {
+            Arc::new(Self {
+                connection,
+                results: StdMutex::new(VecDeque::new()),
+                notify: Notify::new(),
+                closed_notify: Notify::new(),
+                closed: AtomicBool::new(false),
+                fail_next: AtomicBool::new(false),
+                fail_push: AtomicBool::new(false),
+                block_push: AtomicBool::new(false),
+                push_entered: AtomicBool::new(false),
+                push_release: Notify::new(),
+                pushes: AtomicUsize::new(0),
+            })
+        }
+
+        fn push_result(&self, result: AsrResult) {
+            self.results.lock().unwrap().push_back(result);
+            self.notify.notify_waiters();
+        }
+
+        fn fail_now(&self) {
+            self.fail_next.store(true, Ordering::SeqCst);
+            self.notify.notify_waiters();
+        }
+
+        fn fail_pushes(&self) {
+            self.fail_push.store(true, Ordering::SeqCst);
+        }
+
+        fn block_pushes(&self) {
+            self.block_push.store(true, Ordering::SeqCst);
+        }
+
+        fn pushes(&self) -> usize {
+            self.pushes.load(Ordering::SeqCst)
+        }
+
+        fn is_closed(&self) -> bool {
+            self.closed.load(Ordering::SeqCst)
+        }
+
+        async fn feed(&self, frame: MediaFrame) -> rvoip_core::error::Result<()> {
+            let _ = frame;
+            self.pushes.fetch_add(1, Ordering::SeqCst);
+            if self.fail_push.load(Ordering::SeqCst) {
+                return Err(RvoipError::AdmissionRejected("scripted asr push failure"));
+            }
+            if self.block_push.load(Ordering::SeqCst) {
+                self.push_entered.store(true, Ordering::SeqCst);
+                self.push_release.notified().await;
+            }
+            Ok(())
+        }
+
+        async fn next_result(&self) -> Option<AsrResult> {
+            loop {
+                if self.fail_next.load(Ordering::SeqCst) {
+                    return None;
+                }
+                if let Some(result) = self.results.lock().unwrap().pop_front() {
+                    return Some(result);
+                }
+                if self.closed.load(Ordering::SeqCst) {
+                    return None;
+                }
+                tokio::select! {
+                    _ = self.notify.notified() => {}
+                    _ = self.closed_notify.notified() => return None,
+                }
+            }
+        }
+
+        async fn close_stream(&self) -> rvoip_core::error::Result<()> {
+            self.closed.store(true, Ordering::SeqCst);
+            self.closed_notify.notify_waiters();
+            self.push_release.notify_waiters();
+            Ok(())
+        }
+    }
+
+    struct SharedStream(Arc<ScriptedStream>);
+
+    #[async_trait]
+    impl AsrStream for SharedStream {
+        async fn push(&self, frame: MediaFrame) -> rvoip_core::error::Result<()> {
+            self.0.feed(frame).await
+        }
+        async fn next(&self) -> Option<AsrResult> {
+            self.0.next_result().await
+        }
+        async fn close(&self) -> rvoip_core::error::Result<()> {
+            self.0.close_stream().await
+        }
+    }
+
+    #[derive(Default)]
+    struct ScriptedAsrProvider {
+        streams: StdMutex<HashMap<ConnectionId, Arc<ScriptedStream>>>,
+        fail_open: StdMutex<HashSet<ConnectionId>>,
+    }
+
+    impl ScriptedAsrProvider {
+        fn register(&self, connection: ConnectionId) -> Arc<ScriptedStream> {
+            let stream = ScriptedStream::new(connection.clone());
+            self.streams
+                .lock()
+                .unwrap()
+                .insert(connection, Arc::clone(&stream));
+            stream
+        }
+
+        fn fail_open(&self, connection: ConnectionId) {
+            self.fail_open.lock().unwrap().insert(connection);
+        }
+    }
+
+    #[async_trait]
+    impl AsrProvider for ScriptedAsrProvider {
+        async fn open_stream(
+            &self,
+            conn: ConnectionId,
+            _config: AsrConfig,
+        ) -> rvoip_core::error::Result<Box<dyn AsrStream>> {
+            if self.fail_open.lock().unwrap().contains(&conn) {
+                return Err(RvoipError::AdmissionRejected("scripted asr open failure"));
+            }
+            // A live pre-registered stream is reused (one session); after a
+            // session closes it, a new open gets a fresh stream, like a real
+            // provider. This keeps the second session of an operator change
+            // independent from the retired one.
+            let stream = {
+                let mut streams = self.streams.lock().unwrap();
+                match streams.get(&conn) {
+                    Some(existing) if !existing.is_closed() => Arc::clone(existing),
+                    _ => {
+                        let stream = ScriptedStream::new(conn.clone());
+                        streams.insert(conn.clone(), Arc::clone(&stream));
+                        stream
+                    }
+                }
+            };
+            Ok(Box::new(SharedStream(stream)))
+        }
+    }
+
+    // --- sink / helpers -------------------------------------------------
+
+    struct TestSink {
+        tx: mpsc::UnboundedSender<TranscriptionEvent>,
+    }
+
+    impl TestSink {
+        fn pair() -> (Arc<Self>, mpsc::UnboundedReceiver<TranscriptionEvent>) {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (Arc::new(Self { tx }), rx)
+        }
+    }
+
+    impl TranscriptionEventSink for TestSink {
+        fn emit(&self, event: TranscriptionEvent) {
+            let _ = self.tx.send(event);
+        }
+    }
+
+    fn request(call: &str, assignment: &str, profile: &str, key: &str) -> StartRequest {
+        StartRequest {
+            call_uuid: call.to_string(),
+            assignment_id: assignment.to_string(),
+            profile_id: profile.to_string(),
+            idempotency_key: key.to_string(),
+        }
+    }
+
+    fn result(text: &str, is_final: bool) -> AsrResult {
+        AsrResult {
+            stream_id: StreamId::new(),
+            speaker: None,
+            text: text.to_string(),
+            confidence: 1.0,
+            is_final,
+        }
+    }
+
+    fn frame_at(stream: &MockMediaStream, timestamp: u32) -> MediaFrame {
+        MediaFrame {
+            stream_id: stream.id(),
+            kind: StreamKind::Audio,
+            payload: Bytes::from(vec![0x10u8; 160]),
+            timestamp_rtp: timestamp,
+            captured_at: Utc::now(),
+            payload_type: Some(0),
+        }
+    }
+
+    async fn recv_event(
+        rx: &mut mpsc::UnboundedReceiver<TranscriptionEvent>,
+    ) -> TranscriptionEvent {
+        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("transcription event timeout")
+            .expect("transcription sink closed")
+    }
+
+    async fn wait_for(
+        rx: &mut mpsc::UnboundedReceiver<TranscriptionEvent>,
+        predicate: impl Fn(&TranscriptionEvent) -> bool,
+    ) -> TranscriptionEvent {
+        loop {
+            let event = recv_event(rx).await;
+            if predicate(&event) {
+                return event;
+            }
+        }
+    }
+
+    async fn assert_no_event(rx: &mut mpsc::UnboundedReceiver<TranscriptionEvent>) {
+        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            Err(_) => {}
+            Ok(Some(event)) => panic!(
+                "unexpected event after terminal: {} {:?}",
+                event.kind(),
+                event.wire_payload()
+            ),
+            Ok(None) => {}
+        }
+    }
+
+    fn accepted(outcome: StartOutcome) -> rvoip_core::ids::TranscriptionId {
+        match outcome {
+            StartOutcome::Accepted { transcription_id } => transcription_id,
+            StartOutcome::Existing { .. } => panic!("expected a fresh start"),
+        }
+    }
+
+    async fn setup_bridged(
+        call: &str,
+        assignment: &str,
+    ) -> (
+        Arc<Orchestrator>,
+        Arc<MockMediaStream>,
+        Arc<MockMediaStream>,
+        ConnectionId,
+        ConnectionId,
+        BridgeId,
+        Arc<MockAdapter>,
+        Arc<MapAssignmentSource>,
+    ) {
+        let (orch, stream_a, stream_b, conn_a, conn_b, adapter) =
+            setup_two_connection_orchestrator_with_adapter("PCMU", "PCMU").await;
+        let bridge = orch
+            .bridge_connections(conn_a.clone(), conn_b.clone())
+            .await
+            .expect("bridge");
+        let source = MapAssignmentSource::new();
+        source.set(
+            call,
+            CurrentAssignment {
+                assignment_id: assignment.to_string(),
+                customer: conn_a.clone(),
+                agent: conn_b.clone(),
+                bridge_id: bridge.clone(),
+            },
+        );
+        (
+            orch, stream_a, stream_b, conn_a, conn_b, bridge, adapter, source,
+        )
+    }
+
+    // --- tests ----------------------------------------------------------
+
+    #[tokio::test]
+    async fn two_speakers_segments_single_terminal_and_late_output_discarded() {
+        let (orch, _sa, _sb, conn_a, conn_b, _bridge, _adapter, source) =
+            setup_bridged("call-1", "as-1").await;
+        let provider = Arc::new(ScriptedAsrProvider::default());
+        let customer_asr = provider.register(conn_a.clone());
+        let agent_asr = provider.register(conn_b.clone());
+        let (sink, mut events) = TestSink::pair();
+        let service = DualTranscriptionService::new(
+            Arc::clone(&orch),
+            source as Arc<dyn CallAssignmentSource>,
+            provider as Arc<dyn AsrProvider>,
+        );
+        service.set_teardown_timeout(Duration::from_millis(500));
+
+        let tid = accepted(
+            service
+                .start(request("call-1", "as-1", "p1", "k1"), sink)
+                .await
+                .expect("start"),
+        );
+        assert!(matches!(
+            recv_event(&mut events).await,
+            TranscriptionEvent::Started { .. }
+        ));
+        assert_eq!(service.status("call-1").state, RunState::Running.as_str());
+
+        customer_asr.push_result(result("hello", false));
+        customer_asr.push_result(result("hello.", true));
+        agent_asr.push_result(result("hi", false));
+        agent_asr.push_result(result("hi.", true));
+
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            seen.push(recv_event(&mut events).await);
+        }
+        let mut last_seq = 1;
+        for event in &seen {
+            assert!(event.seq() > last_seq, "seq must be monotonic");
+            last_seq = event.seq();
+        }
+        let customer_partial = seen
+            .iter()
+            .find_map(|event| match event {
+                TranscriptionEvent::Partial(segment)
+                    if segment.speaker == rvoip_core::transcription::Speaker::Customer =>
+                {
+                    Some(segment.clone())
+                }
+                _ => None,
+            })
+            .expect("customer partial");
+        let customer_final = seen
+            .iter()
+            .find_map(|event| match event {
+                TranscriptionEvent::Final(segment)
+                    if segment.speaker == rvoip_core::transcription::Speaker::Customer =>
+                {
+                    Some(segment.clone())
+                }
+                _ => None,
+            })
+            .expect("customer final");
+        let agent_final = seen
+            .iter()
+            .find_map(|event| match event {
+                TranscriptionEvent::Final(segment)
+                    if segment.speaker == rvoip_core::transcription::Speaker::Agent =>
+                {
+                    Some(segment.clone())
+                }
+                _ => None,
+            })
+            .expect("agent final");
+        assert_eq!(customer_partial.text, "hello");
+        assert_eq!(customer_partial.segment_id, 1);
+        assert_eq!(customer_partial.revision, 0);
+        assert_eq!(customer_final.text, "hello.");
+        assert_eq!(customer_final.segment_id, 1);
+        assert_eq!(customer_final.revision, 1);
+        assert_eq!(agent_final.text, "hi.");
+        assert_eq!(agent_final.segment_id, 1);
+
+        let stopped = service.stop("call-1", tid.as_str()).await.expect("stop");
+        assert!(stopped.stopped);
+        assert!(matches!(
+            recv_event(&mut events).await,
+            TranscriptionEvent::Ended { .. }
+        ));
+        assert_eq!(service.status("call-1").state, RunState::Ended.as_str());
+
+        // Late provider output is discarded after the single terminal.
+        customer_asr.push_result(result("late", true));
+        assert_no_event(&mut events).await;
+    }
+
+    #[tokio::test]
+    async fn retry_concurrent_and_idempotency_conflict_are_distinct() {
+        let (orch, _sa, _sb, conn_a, conn_b, _bridge, _adapter, source) =
+            setup_bridged("call-2", "as-2").await;
+        let provider = Arc::new(ScriptedAsrProvider::default());
+        provider.register(conn_a.clone());
+        provider.register(conn_b.clone());
+        let (sink, mut events) = TestSink::pair();
+        let service = DualTranscriptionService::new(
+            Arc::clone(&orch),
+            source as Arc<dyn CallAssignmentSource>,
+            provider as Arc<dyn AsrProvider>,
+        );
+        service.set_teardown_timeout(Duration::from_millis(500));
+
+        let tid = accepted(
+            service
+                .start(request("call-2", "as-2", "p1", "k2"), sink)
+                .await
+                .expect("start"),
+        );
+        let (_sink2, _events2) = TestSink::pair();
+        let retry = service
+            .start(request("call-2", "as-2", "p1", "k2"), _sink2)
+            .await
+            .expect("idempotent retry");
+        assert!(matches!(
+            retry,
+            StartOutcome::Existing { transcription_id } if transcription_id == tid
+        ));
+
+        let conflict = service
+            .start(request("call-2", "as-2", "other", "k2"), TestSink::pair().0)
+            .await
+            .expect_err("coherent key with different params must conflict");
+        assert_eq!(conflict.code, StartErrorCode::Conflict);
+
+        let active = service
+            .start(request("call-2", "as-2", "p1", "k3"), TestSink::pair().0)
+            .await
+            .expect_err("second key while active");
+        assert_eq!(active.code, StartErrorCode::AlreadyActive);
+
+        assert!(matches!(
+            recv_event(&mut events).await,
+            TranscriptionEvent::Started { .. }
+        ));
+        service.stop("call-2", tid.as_str()).await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn stale_assignment_and_no_bridge_are_distinct() {
+        let (orch, _sa, _sb, conn_a, conn_b, bridge, _adapter, source) =
+            setup_bridged("call-3", "as-current").await;
+        let provider = Arc::new(ScriptedAsrProvider::default());
+        provider.register(conn_a.clone());
+        provider.register(conn_b.clone());
+        let service = DualTranscriptionService::new(
+            Arc::clone(&orch),
+            source as Arc<dyn CallAssignmentSource>,
+            provider as Arc<dyn AsrProvider>,
+        );
+
+        let stale = service
+            .start(
+                request("call-3", "as-old", "p1", "k-stale"),
+                TestSink::pair().0,
+            )
+            .await
+            .expect_err("stale assignment");
+        assert_eq!(stale.code, StartErrorCode::StaleAssignment);
+
+        orch.unbridge_connections(bridge.clone())
+            .await
+            .expect("unbridge");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let no_bridge = service
+            .start(
+                request("call-3", "as-current", "p1", "k-nobridge"),
+                TestSink::pair().0,
+            )
+            .await
+            .expect_err("no bridge");
+        assert_eq!(no_bridge.code, StartErrorCode::NoBridge);
+    }
+
+    #[tokio::test]
+    async fn operator_change_ends_old_session_and_new_assignment_uses_new_id() {
+        let (orch, _sa, _sb, conn_a, conn_b, old_bridge, adapter, source) =
+            setup_bridged("call-4", "as-old").await;
+        let session_id = orch
+            .session_for_connection(&conn_a)
+            .unwrap_or_else(SessionId::new);
+        let provider = Arc::new(ScriptedAsrProvider::default());
+        let old_agent_asr = provider.register(conn_b.clone());
+        let old_customer_asr = provider.register(conn_a.clone());
+        let (sink, mut events) = TestSink::pair();
+        let source_for_service: Arc<dyn CallAssignmentSource> = source.clone();
+        let provider_for_service: Arc<dyn AsrProvider> = provider.clone();
+        let service = DualTranscriptionService::new(
+            Arc::clone(&orch),
+            source_for_service,
+            provider_for_service,
+        );
+        service.set_teardown_timeout(Duration::from_millis(500));
+
+        let old_tid = accepted(
+            service
+                .start(request("call-4", "as-old", "p1", "k-old"), sink)
+                .await
+                .expect("old start"),
+        );
+        assert!(matches!(
+            recv_event(&mut events).await,
+            TranscriptionEvent::Started { .. }
+        ));
+
+        // Operator change: detach the old agent leg and bridge a new one.
+        orch.unbridge_connections(old_bridge)
+            .await
+            .expect("unbridge");
+        let conn_c = ConnectionId::new();
+        let stream_c = MockMediaStream::new("PCMU");
+        adapter.register_connection(conn_c.clone(), Arc::clone(&stream_c));
+        adapter.announce(conn_c.clone(), session_id).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let new_bridge = orch
+            .bridge_connections(conn_a.clone(), conn_c.clone())
+            .await
+            .expect("re-bridge");
+        provider.register(conn_c.clone());
+        source.set(
+            "call-4",
+            CurrentAssignment {
+                assignment_id: "as-new".to_string(),
+                customer: conn_a.clone(),
+                agent: conn_c.clone(),
+                bridge_id: new_bridge,
+            },
+        );
+
+        let ended = wait_for(&mut events, |event| {
+            matches!(event, TranscriptionEvent::Ended { .. })
+        })
+        .await;
+        assert_eq!(ended.transcription_id(), &old_tid);
+        // The retired session must finish closing its provider streams before
+        // the next session opens fresh ones on the same legs.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !(old_customer_asr.is_closed() && old_agent_asr.is_closed()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("retired provider streams closed");
+
+        let (sink2, mut events2) = TestSink::pair();
+        let new_tid = accepted(
+            service
+                .start(request("call-4", "as-new", "p1", "k-new"), sink2)
+                .await
+                .expect("new start"),
+        );
+        assert_ne!(new_tid, old_tid);
+        assert!(matches!(
+            recv_event(&mut events2).await,
+            TranscriptionEvent::Started { .. }
+        ));
+
+        // Output from the retired agent leg must never reach the new session.
+        old_agent_asr.push_result(result("stale-agent", true));
+        assert_no_event(&mut events2).await;
+        service
+            .stop("call-4", new_tid.as_str())
+            .await
+            .expect("stop");
+    }
+
+    #[tokio::test]
+    async fn one_asr_failure_closes_both_and_emits_a_single_failed() {
+        let (orch, _sa, _sb, conn_a, conn_b, bridge, _adapter, source) =
+            setup_bridged("call-5", "as-5").await;
+        let provider = Arc::new(ScriptedAsrProvider::default());
+        let customer_asr = provider.register(conn_a.clone());
+        let agent_asr = provider.register(conn_b.clone());
+        let (sink, mut events) = TestSink::pair();
+        let service = DualTranscriptionService::new(
+            Arc::clone(&orch),
+            source as Arc<dyn CallAssignmentSource>,
+            provider as Arc<dyn AsrProvider>,
+        );
+        service.set_teardown_timeout(Duration::from_millis(500));
+
+        let _tid = accepted(
+            service
+                .start(request("call-5", "as-5", "p1", "k5"), sink)
+                .await
+                .expect("start"),
+        );
+        assert!(matches!(
+            recv_event(&mut events).await,
+            TranscriptionEvent::Started { .. }
+        ));
+        agent_asr.fail_now();
+        let failed = wait_for(&mut events, |event| {
+            matches!(event, TranscriptionEvent::Failed { .. })
+        })
+        .await;
+        assert!(matches!(failed, TranscriptionEvent::Failed { .. }));
+        assert_eq!(service.status("call-5").state, RunState::Failed.as_str());
+        // The call itself is still active and bridged.
+        assert_eq!(orch.bridge_id_for_connection(&conn_a), Some(bridge),);
+        // No second terminal, and the healthy stream is closed.
+        assert_no_event(&mut events).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !customer_asr.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("healthy ASR closed");
+    }
+
+    #[tokio::test]
+    async fn stop_while_provider_push_is_blocked_still_terminates_and_closes() {
+        let (orch, stream_a, _sb, conn_a, conn_b, _bridge, _adapter, source) =
+            setup_bridged("call-6", "as-6").await;
+        let provider = Arc::new(ScriptedAsrProvider::default());
+        let customer_asr = provider.register(conn_a.clone());
+        let agent_asr = provider.register(conn_b.clone());
+        let (sink, mut events) = TestSink::pair();
+        let service = DualTranscriptionService::new(
+            Arc::clone(&orch),
+            source as Arc<dyn CallAssignmentSource>,
+            provider as Arc<dyn AsrProvider>,
+        );
+        service.set_teardown_timeout(Duration::from_millis(300));
+
+        let tid = accepted(
+            service
+                .start(request("call-6", "as-6", "p1", "k6"), sink)
+                .await
+                .expect("start"),
+        );
+        assert!(matches!(
+            recv_event(&mut events).await,
+            TranscriptionEvent::Started { .. }
+        ));
+        customer_asr.block_pushes();
+        stream_a.inject(frame_at(&stream_a, 0)).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while customer_asr.pushes() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("push entered");
+
+        let stopped = service
+            .stop("call-6", tid.as_str())
+            .await
+            .expect("stop must not hang on a blocked provider");
+        assert!(stopped.stopped);
+        assert!(matches!(
+            recv_event(&mut events).await,
+            TranscriptionEvent::Ended { .. }
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !(customer_asr.is_closed() && agent_asr.is_closed()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both ASR streams closed despite the blocked push");
+    }
+
+    #[tokio::test]
+    async fn observable_audio_loss_emits_gap_with_stream_and_interval() {
+        let (orch, stream_a, _sb, conn_a, conn_b, _bridge, _adapter, source) =
+            setup_bridged("call-7", "as-7").await;
+        let provider = Arc::new(ScriptedAsrProvider::default());
+        provider.register(conn_a.clone());
+        provider.register(conn_b.clone());
+        let (sink, mut events) = TestSink::pair();
+        let service = DualTranscriptionService::new(
+            Arc::clone(&orch),
+            source as Arc<dyn CallAssignmentSource>,
+            provider as Arc<dyn AsrProvider>,
+        );
+        service.set_teardown_timeout(Duration::from_millis(500));
+
+        let tid = accepted(
+            service
+                .start(request("call-7", "as-7", "p1", "k7"), sink)
+                .await
+                .expect("start"),
+        );
+        assert!(matches!(
+            recv_event(&mut events).await,
+            TranscriptionEvent::Started { .. }
+        ));
+        for timestamp in [0u32, 160, 320, 1_600] {
+            stream_a.inject(frame_at(&stream_a, timestamp)).await;
+        }
+        let gap = wait_for(&mut events, |event| {
+            matches!(event, TranscriptionEvent::Gap(_))
+        })
+        .await;
+        match gap {
+            TranscriptionEvent::Gap(gap) => {
+                assert_eq!(gap.speaker, rvoip_core::transcription::Speaker::Customer);
+                assert_eq!(gap.interval.precision, "rtp_timestamp");
+                assert!(gap.interval.to_offset_ms >= gap.interval.from_offset_ms);
+            }
+            _ => unreachable!(),
+        }
+        service.stop("call-7", tid.as_str()).await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn no_started_event_until_both_asrs_are_ready() {
+        let (orch, _sa, _sb, conn_a, conn_b, _bridge, _adapter, source) =
+            setup_bridged("call-8", "as-8").await;
+        let provider = Arc::new(ScriptedAsrProvider::default());
+        provider.register(conn_a.clone());
+        provider.fail_open(conn_b.clone());
+        let (sink, mut events) = TestSink::pair();
+        let service =
+            DualTranscriptionService::new(Arc::clone(&orch), source.clone(), provider.clone());
+        service.set_teardown_timeout(Duration::from_millis(500));
+
+        let _tid = accepted(
+            service
+                .start(request("call-8", "as-8", "p1", "k8"), sink)
+                .await
+                .expect("start"),
+        );
+        let first = recv_event(&mut events).await;
+        assert!(
+            matches!(first, TranscriptionEvent::Failed { .. }),
+            "started must not fire before both ASRs are open"
+        );
+        assert_eq!(service.status("call-8").state, RunState::Failed.as_str());
+        assert_no_event(&mut events).await;
+    }
+
+    #[tokio::test]
+    async fn asr_push_failure_closes_both_and_emits_one_failed() {
+        let (orch, _sa, stream_b, conn_a, conn_b, _bridge, _adapter, source) =
+            setup_bridged("call-9", "as-9").await;
+        let provider = Arc::new(ScriptedAsrProvider::default());
+        let customer_asr = provider.register(conn_a.clone());
+        let agent_asr = provider.register(conn_b.clone());
+        let (sink, mut events) = TestSink::pair();
+        let service =
+            DualTranscriptionService::new(Arc::clone(&orch), source.clone(), provider.clone());
+        service.set_teardown_timeout(Duration::from_millis(500));
+
+        let _tid = accepted(
+            service
+                .start(request("call-9", "as-9", "p1", "k9"), sink)
+                .await
+                .expect("start"),
+        );
+        assert!(matches!(
+            recv_event(&mut events).await,
+            TranscriptionEvent::Started { .. }
+        ));
+        agent_asr.fail_pushes();
+        stream_b.inject(frame_at(&stream_b, 0)).await;
+        let failed = wait_for(&mut events, |event| {
+            matches!(event, TranscriptionEvent::Failed { .. })
+        })
+        .await;
+        assert!(matches!(failed, TranscriptionEvent::Failed { .. }));
+        assert_eq!(service.status("call-9").state, RunState::Failed.as_str());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !customer_asr.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("healthy ASR closed");
+        assert_no_event(&mut events).await;
+    }
+}

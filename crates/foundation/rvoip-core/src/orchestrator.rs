@@ -5084,6 +5084,17 @@ impl Orchestrator {
         })
     }
 
+    /// The current cross-transport bridge generation that owns `conn`, if any.
+    ///
+    /// This is the authoritative assignment generation for dual-leg observers:
+    /// it changes when the bridge is replaced (operator handoff), not only when
+    /// the two peers change.
+    pub fn bridge_id_for_connection(&self, conn: &ConnectionId) -> Option<BridgeId> {
+        self.cross_bridge_owners
+            .get(conn)
+            .map(|owner| owner.value().clone())
+    }
+
     /// Offers one validated inbound application data message to the exact
     /// bridge route that owns its source connection. This path performs no
     /// await and never invokes an application policy on adapter-event ingest.
@@ -5384,7 +5395,7 @@ impl Orchestrator {
     }
 
     /// Current bound on cooperative provider teardown.
-    fn provider_teardown_timeout(&self) -> Duration {
+    pub(crate) fn provider_teardown_timeout(&self) -> Duration {
         Duration::from_millis(self.provider_teardown_timeout_ms.load(Ordering::Relaxed))
     }
 
@@ -7322,6 +7333,23 @@ impl Orchestrator {
         self.sessions_by_connection
             .get(connection_id)
             .map(|e| e.value().clone())
+    }
+
+    /// Resolve a Connection's Session even when it was attached without
+    /// `route_inbound_connection` (for example in-process/mock adapters that
+    /// supply a `SessionId` directly on the inbound event).
+    pub fn session_for_connection(&self, connection_id: &ConnectionId) -> Option<SessionId> {
+        if let Some(session) = self.sessions_by_connection.get(connection_id) {
+            return Some(session.value().clone());
+        }
+        self.sessions.iter().find_map(|entry| {
+            let guard = entry.value().read().expect("session lock poisoned");
+            if guard.connections.contains_key(connection_id) {
+                Some(entry.key().clone())
+            } else {
+                None
+            }
+        })
     }
 
     /// Read-only handle to a live Conversation. Holds the inner Arc
@@ -13739,7 +13767,7 @@ impl Orchestrator {
     /// Attach a bounded observer channel to a Connection's reusable source
     /// graph. The returned route owns its graph membership and removes itself
     /// on drop, which makes attachment cancellation leak-free.
-    async fn media_tap_for_connection(
+    pub(crate) async fn media_tap_for_connection(
         &self,
         connection_id: ConnectionId,
         channel_capacity: usize,
