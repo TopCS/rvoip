@@ -4779,6 +4779,17 @@ mod dual_transcription_tests {
         }
     }
 
+    fn tone_frame(stream: &MockMediaStream, timestamp: u32, value: u8) -> MediaFrame {
+        MediaFrame {
+            stream_id: stream.id(),
+            kind: StreamKind::Audio,
+            payload: Bytes::from(vec![value; 160]),
+            timestamp_rtp: timestamp,
+            captured_at: Utc::now(),
+            payload_type: Some(0),
+        }
+    }
+
     async fn recv_event(
         rx: &mut mpsc::UnboundedReceiver<TranscriptionEvent>,
     ) -> TranscriptionEvent {
@@ -5131,16 +5142,18 @@ mod dual_transcription_tests {
 
     #[tokio::test]
     async fn one_asr_failure_closes_both_and_emits_a_single_failed() {
-        let (orch, _sa, _sb, conn_a, conn_b, bridge, _adapter, source) =
+        let (orch, stream_a, stream_b, conn_a, conn_b, bridge, _adapter, source) =
             setup_bridged("call-5", "as-5").await;
+        let mut out_b = stream_b.take_external_out();
+        let mut out_a = stream_a.take_external_out();
         let provider = Arc::new(ScriptedAsrProvider::default());
         let customer_asr = provider.register(conn_a.clone());
         let agent_asr = provider.register(conn_b.clone());
         let (sink, mut events) = TestSink::pair();
         let service = DualTranscriptionService::new(
             Arc::clone(&orch),
-            source as Arc<dyn CallAssignmentSource>,
-            provider as Arc<dyn AsrProvider>,
+            source.clone(),
+            provider.clone(),
         );
         service.set_teardown_timeout(Duration::from_millis(500));
 
@@ -5154,6 +5167,22 @@ mod dual_transcription_tests {
             recv_event(&mut events).await,
             TranscriptionEvent::Started { .. }
         ));
+
+        // Quantitative bidirectional audio through the real bridge before the
+        // failure: distinct payloads must arrive in both directions.
+        stream_a.inject(tone_frame(&stream_a, 0, 0xA1)).await;
+        let a_to_b = tokio::time::timeout(Duration::from_secs(2), out_b.recv())
+            .await
+            .expect("A->B timeout")
+            .expect("B out closed");
+        assert_eq!(a_to_b.payload[0], 0xA1);
+        stream_b.inject(tone_frame(&stream_b, 160, 0xB1)).await;
+        let b_to_a = tokio::time::timeout(Duration::from_secs(2), out_a.recv())
+            .await
+            .expect("B->A timeout")
+            .expect("A out closed");
+        assert_eq!(b_to_a.payload[0], 0xB1);
+
         agent_asr.fail_now();
         let failed = wait_for(&mut events, |event| {
             matches!(event, TranscriptionEvent::Failed { .. })
@@ -5162,7 +5191,22 @@ mod dual_transcription_tests {
         assert!(matches!(failed, TranscriptionEvent::Failed { .. }));
         assert_eq!(service.status("call-5").state, RunState::Failed.as_str());
         // The call itself is still active and bridged.
-        assert_eq!(orch.bridge_id_for_connection(&conn_a), Some(bridge),);
+        assert_eq!(orch.bridge_id_for_connection(&conn_a), Some(bridge));
+
+        // Audio still flows both ways after the single ASR failed.
+        stream_a.inject(tone_frame(&stream_a, 320, 0xA2)).await;
+        let a_to_b_after = tokio::time::timeout(Duration::from_secs(2), out_b.recv())
+            .await
+            .expect("A->B after failure timeout")
+            .expect("B out closed");
+        assert_eq!(a_to_b_after.payload[0], 0xA2);
+        stream_b.inject(tone_frame(&stream_b, 480, 0xB2)).await;
+        let b_to_a_after = tokio::time::timeout(Duration::from_secs(2), out_a.recv())
+            .await
+            .expect("B->A after failure timeout")
+            .expect("A out closed");
+        assert_eq!(b_to_a_after.payload[0], 0xB2);
+
         // No second terminal, and the healthy stream is closed.
         assert_no_event(&mut events).await;
         tokio::time::timeout(Duration::from_secs(2), async {
