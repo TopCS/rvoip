@@ -5150,11 +5150,8 @@ mod dual_transcription_tests {
         let customer_asr = provider.register(conn_a.clone());
         let agent_asr = provider.register(conn_b.clone());
         let (sink, mut events) = TestSink::pair();
-        let service = DualTranscriptionService::new(
-            Arc::clone(&orch),
-            source.clone(),
-            provider.clone(),
-        );
+        let service =
+            DualTranscriptionService::new(Arc::clone(&orch), source.clone(), provider.clone());
         service.set_teardown_timeout(Duration::from_millis(500));
 
         let _tid = accepted(
