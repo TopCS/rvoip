@@ -8,7 +8,7 @@ The primary API attaches an agent to a caller connection that is already bound
 to an active rvoip session. `attach_agent` creates a new Conversation
 Participant (`kind=Ai`, `role=Agent`) and originates the Vapi Connection
 under that id — it does **not** reuse the caller's `participant_id`. Use
-`attach_agent_for_participant` when Parley (or another Conversation server)
+`attach_agent_for_participant` when a Conversation server
 already allocated the AI Participant. `VapiAgentCall::ai_participant_id()`
 returns that id.
 
@@ -100,6 +100,8 @@ Call events are available through `VapiAgentCall::subscribe_events` and
 than closing the audio session. The first per-call subscriber also receives
 events buffered during activation. DTMF and transfer remain owned by the rvoip
 caller leg; Vapi's WebSocket transport does not define an RTP/DTMF input.
+`VapiAdapter::dtmf_input_support` therefore returns `InputSupport::Unsupported`
+and `send_dtmf` returns `NotImplemented`; digits are never turned into text.
 
 Production configuration requires HTTPS and WSS. API keys, returned socket
 URLs, assistant definitions, transcripts, audio, and tool payloads are omitted

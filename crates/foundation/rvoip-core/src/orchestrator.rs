@@ -1930,6 +1930,8 @@ pub struct Orchestrator {
     transcriptions: Arc<DashMap<crate::ids::TranscriptionId, TranscriptionHandle>>,
     /// P5 — live AI attachments.
     ai_attachments: Arc<DashMap<crate::ids::AiAttachmentId, AiAttachmentHandle>>,
+    /// Input queues of the AI attachments that accept DTMF.
+    ai_inputs: Arc<crate::ai_input::AiInputRoutes>,
     /// P5 — per-listener channel receivers (for `ListenerSink::Channel`).
     listener_channels: Arc<
         DashMap<
@@ -2597,20 +2599,6 @@ pub(crate) struct AiProviderStatus {
 pub(crate) struct AiAttachmentHandle {
     pub media: MediaTapHandle,
     pub connection_id: ConnectionId,
-    /// P5 — flips to `true` when a TTS playback is in flight and to
-    /// `false` when it isn't. Barge-in inspects this to decide
-    /// whether an incoming ASR partial should cancel a playback.
-    /// Stored here only to keep the Arc alive at the orchestrator
-    /// level; the dialog task holds its own clone and does all the
-    /// reads. Retained so a future external "is speaking?" / "stop
-    /// speaking" API can hook into it without re-plumbing the task.
-    #[allow(dead_code)]
-    pub speaking: Arc<std::sync::atomic::AtomicBool>,
-    /// P5 — current playback cancel signal. When barge-in fires, the
-    /// orchestrator sends `()` to abort the in-flight TTS pipe.
-    /// Same lifetime/retention rationale as `speaking` above.
-    #[allow(dead_code)]
-    pub speak_cancel: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     /// V2.B — admission permit; released once provider teardown finishes.
     pub _permit: Option<tokio::sync::OwnedSemaphorePermit>,
     /// What the attachment task observed about its provider, read at
@@ -2619,6 +2607,8 @@ pub(crate) struct AiAttachmentHandle {
     /// The Session and the AI Participant this attachment joined to it. The
     /// Participant leaves the Session when the attachment is removed.
     pub participant: Option<(SessionId, ParticipantId)>,
+    /// Keeps DTMF routed to the attachment, when its dialog manager takes it.
+    pub _input: Option<crate::ai_input::AiInputRegistration>,
 }
 
 const AI_PENDING: u8 = 0;
@@ -2817,6 +2807,7 @@ impl Orchestrator {
             recordings: Arc::new(DashMap::new()),
             transcriptions: Arc::new(DashMap::new()),
             ai_attachments: Arc::new(DashMap::new()),
+            ai_inputs: Arc::default(),
             listener_channels: Arc::new(DashMap::new()),
             listener_tasks: Arc::new(DashMap::new()),
             session_quality: Arc::new(DashMap::new()),
@@ -2936,6 +2927,7 @@ impl Orchestrator {
             recordings: Arc::new(DashMap::new()),
             transcriptions: Arc::new(DashMap::new()),
             ai_attachments: Arc::new(DashMap::new()),
+            ai_inputs: Arc::default(),
             listener_channels: Arc::new(DashMap::new()),
             listener_tasks: Arc::new(DashMap::new()),
             session_quality: Arc::new(DashMap::new()),
@@ -7915,7 +7907,7 @@ impl Orchestrator {
         Ok(true)
     }
 
-    /// Re-open a Closed Conversation so Parley identity match can continue
+    /// Re-open a Closed Conversation so an application's identity match can continue
     /// the same `cid` inside the reopen window. No-op if already Open.
     pub async fn reopen_conversation(&self, id: ConversationId) -> Result<()> {
         let conv_arc = self
@@ -11410,6 +11402,8 @@ impl Orchestrator {
                 if !authoritative {
                     return;
                 }
+                self.ai_inputs
+                    .deliver_dtmf(&connection_id, &digits, duration_ms);
                 // Gap plan §4.3 / v1 punch list — cross-bridge DTMF
                 // auto-route. When the connection is part of a
                 // cross-transport bridge, forward the digits to the
@@ -11439,7 +11433,7 @@ impl Orchestrator {
                                         debug!(
                                             ?src,
                                             ?peer_for_task,
-                                            digits = %digits_for_task,
+                                            digit_count = digits_for_task.chars().count(),
                                             "orchestrator: auto-forwarded DTMF across cross-transport bridge"
                                         );
                                     }
@@ -14101,8 +14095,24 @@ impl Orchestrator {
     ///
     /// P5 barge-in: when ASR yields a partial / final result while a
     /// TTS playback is in flight, the orchestrator cancels the
-    /// playback and emits `Event::BargeInDetected` before continuing
-    /// the dialog loop.
+    /// playback and emits `Event::BargeInDetected` once before continuing
+    /// the dialog loop, where a final result gets its `turn`. A result that
+    /// arrives earlier, while the reply is being decided or synthesized,
+    /// drops the reply without that event, because nothing was playing.
+    /// An echo of the agent's own audio that the ASR provider transcribes
+    /// counts as speech.
+    ///
+    /// A result whose text is empty or only whitespace is not speech: it
+    /// leaves the reply alone, and a final one gets its `turn` after the
+    /// reply, in order. At most 64 such finals are held; a further one is
+    /// dropped and counted in `rvoip_ai_input_dropped_total`
+    /// (`kind="empty_transcript"`).
+    ///
+    /// DTMF: when the DialogManager's `supports_input` accepts it, each key
+    /// the caller presses is delivered once to `on_input`, in order and never
+    /// during a `turn`. A keypress cuts off the reply being prepared or
+    /// played; `Event::BargeInDetected` reports speech only. See
+    /// [`DialogManager::on_input`](crate::harness::DialogManager::on_input).
     #[instrument(skip(self, provider_ref, config), fields(connection_id = %connection_id))]
     pub async fn attach_ai(
         self: &Arc<Self>,
@@ -14198,9 +14208,6 @@ impl Orchestrator {
             })?;
 
         let aid = crate::ids::AiAttachmentId::new();
-        let speaking = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let speak_cancel: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>> =
-            Arc::new(tokio::sync::Mutex::new(None));
 
         let stream: Arc<dyn crate::harness::AsrStream> = Arc::from(
             asr.open_stream(connection_id.clone(), crate::harness::AsrConfig::default())
@@ -14217,11 +14224,18 @@ impl Orchestrator {
             }
         };
 
+        let (input_registration, mut input) = if dialog
+            .supports_input(crate::harness::DialogInputKind::Dtmf)
+        {
+            let (registration, queue) = self.ai_inputs.register(connection_id.clone(), aid.clone());
+            (Some(registration), queue)
+        } else {
+            (None, crate::ai_input::AiInputQueue::default())
+        };
+
         let me = Arc::clone(self);
         let connection_id_for_task = connection_id.clone();
         let aid_for_task = aid.clone();
-        let speaking_for_task = Arc::clone(&speaking);
-        let speak_cancel_for_task = Arc::clone(&speak_cancel);
         let mut media = MediaTapHandle::default();
         // `stop` fires on detach/Connection teardown (parent token) or when
         // either loop below ends on its own (local cancel).
@@ -14259,31 +14273,38 @@ impl Orchestrator {
                 }
             };
             let dialog_loop = async {
+                let mut speech = crate::ai_speech::AiSpeech::new(&*stream);
                 loop {
                     let next = tokio::select! {
+                        biased;
                         _ = stop.cancelled() => break,
-                        next = stream.next() => next,
+                        event = input.next(), if input.is_enabled() => Err(event),
+                        next = speech.next() => Ok(next),
                     };
-                    let Some(asr_result) = next else { break };
-                    // P5 barge-in: if user speech detected while we're
-                    // speaking, cancel current playback + fire event.
-                    if speaking_for_task.load(std::sync::atomic::Ordering::Relaxed) {
-                        if let Some(tx) = speak_cancel_for_task.lock().await.take() {
-                            let _ = tx.send(());
+                    let turn = match next {
+                        Err(event) => tokio::select! {
+                            _ = stop.cancelled() => break,
+                            turn = async {
+                                let stream_id = me
+                                    .ai_audio_stream(&connection_id)
+                                    .await
+                                    .map(|audio| audio.id());
+                                let caller_input =
+                                    crate::harness::DialogInput::new(connection_id.clone(), event)
+                                        .with_stream_id(stream_id);
+                                dialog.on_input(&caller_input).await
+                            } => turn,
+                        },
+                        Ok(next) => {
+                            let Some(asr_result) = next else { break };
+                            if !asr_result.is_final {
+                                continue;
+                            }
+                            tokio::select! {
+                                _ = stop.cancelled() => break,
+                                turn = dialog.turn(&asr_result) => turn,
+                            }
                         }
-                        speaking_for_task.store(false, std::sync::atomic::Ordering::Relaxed);
-                        me.emit(Event::BargeInDetected {
-                            connection_id: connection_id.clone(),
-                            ai_attachment_id: aid_for_task.clone(),
-                            at: Utc::now(),
-                        });
-                    }
-                    if !asr_result.is_final {
-                        continue;
-                    }
-                    let turn = tokio::select! {
-                        _ = stop.cancelled() => break,
-                        turn = dialog.turn(&asr_result) => turn,
                     };
                     let action = match turn {
                         Ok(a) => a,
@@ -14298,20 +14319,22 @@ impl Orchestrator {
                         crate::harness::DialogAction::Listen => continue,
                         crate::harness::DialogAction::End => break,
                         crate::harness::DialogAction::Say { text, voice } => {
+                            // The caller pressed a key while this reply was
+                            // being decided; it would be cut off at once.
+                            if input.has_waiting() {
+                                continue;
+                            }
                             // Resolve the destination first so synthesis
                             // targets its negotiated codec.
-                            let destination = match me.adapter_for(&connection_id) {
-                                Ok(adapter) => adapter
-                                    .streams(connection_id.clone())
-                                    .await
-                                    .ok()
-                                    .and_then(|streams| {
-                                        streams.into_iter().find(|s| s.kind() == StreamKind::Audio)
-                                    }),
-                                Err(_) => None,
-                            };
+                            let destination = me.ai_audio_stream(&connection_id).await;
+                            // Speech drops a reply that is not playing yet,
+                            // as a keypress does. Biased, so a reply the
+                            // caller already spoke over is not requested.
                             let synthesized = tokio::select! {
+                                biased;
                                 _ = stop.cancelled() => break,
+                                _ = input.arrived(), if input.is_enabled() => continue,
+                                _ = speech.arrived() => continue,
                                 synthesized = tts.synthesize(crate::harness::TtsRequest {
                                     voice,
                                     text,
@@ -14324,11 +14347,8 @@ impl Orchestrator {
                                 Err(_) => continue,
                             };
                             let mut playback = TtsPlaybackCancelGuard::new(playback);
-                            let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-                            *speak_cancel_for_task.lock().await = Some(cancel_tx);
-                            speaking_for_task.store(true, std::sync::atomic::Ordering::Relaxed);
-
                             let mut playback_completed = false;
+                            let mut barge_in = false;
                             'playback: {
                                 let Some(audio) = destination else {
                                     break 'playback;
@@ -14346,8 +14366,12 @@ impl Orchestrator {
                                 let mut pacer = crate::playback::FramePacer::default();
                                 loop {
                                     let frame = tokio::select! {
-                                        _ = &mut cancel_rx => break 'playback,
                                         _ = stop.cancelled() => break 'playback,
+                                        _ = input.arrived(), if input.is_enabled() => break 'playback,
+                                        _ = speech.arrived() => {
+                                            barge_in = true;
+                                            break 'playback;
+                                        }
                                         frame = frames.next_frame(playback.playback()) => frame,
                                     };
                                     let frame = match frame {
@@ -14360,8 +14384,12 @@ impl Orchestrator {
                                     };
                                     let release = pacer.next_release();
                                     let sent = tokio::select! {
-                                        _ = &mut cancel_rx => break 'playback,
                                         _ = stop.cancelled() => break 'playback,
+                                        _ = input.arrived(), if input.is_enabled() => break 'playback,
+                                        _ = speech.arrived() => {
+                                            barge_in = true;
+                                            break 'playback;
+                                        }
                                         sent = async {
                                             tokio::time::sleep_until(release).await;
                                             tx.send(frame).await
@@ -14382,9 +14410,13 @@ impl Orchestrator {
                             } else {
                                 playback.complete();
                             }
-                            speaking_for_task.store(false, std::sync::atomic::Ordering::Relaxed);
-                            // Drain any stale cancel sender (defensive).
-                            let _ = speak_cancel_for_task.lock().await.take();
+                            if barge_in {
+                                me.emit(Event::BargeInDetected {
+                                    connection_id: connection_id.clone(),
+                                    ai_attachment_id: aid_for_task.clone(),
+                                    at: Utc::now(),
+                                });
+                            }
                         }
                     }
                 }
@@ -14475,11 +14507,10 @@ impl Orchestrator {
             AiAttachmentHandle {
                 media,
                 connection_id: connection_id.clone(),
-                speaking,
-                speak_cancel,
                 _permit: ai_permit,
                 status: Arc::clone(&status),
                 participant,
+                _input: input_registration,
             },
         );
         // A drain sets its flag before it lists attachments, and this attach
@@ -14512,6 +14543,20 @@ impl Orchestrator {
         drop(lifecycle_guards);
         self.supervise_ai_routes(aid.clone(), statuses);
         Ok(aid)
+    }
+
+    /// The audio stream of an AI attachment's Connection.
+    async fn ai_audio_stream(
+        &self,
+        connection_id: &ConnectionId,
+    ) -> Option<Arc<dyn crate::stream::MediaStream>> {
+        self.adapter_for(connection_id)
+            .ok()?
+            .streams(connection_id.clone())
+            .await
+            .ok()?
+            .into_iter()
+            .find(|stream| stream.kind() == StreamKind::Audio)
     }
 
     /// P5 — attach a listener tap. Spawns a per-Connection task that

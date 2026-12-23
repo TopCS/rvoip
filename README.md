@@ -7,10 +7,10 @@
 
 [![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](#license)
-[![rvoip](https://img.shields.io/crates/v/rvoip.svg?label=rvoip&release=0.5.9)](https://crates.io/crates/rvoip/0.5.9)
-[![rvoip-sip](https://img.shields.io/crates/v/rvoip-sip.svg?label=rvoip-sip&release=0.5.9)](https://crates.io/crates/rvoip-sip/0.5.9)
-[![Facade API](https://img.shields.io/docsrs/rvoip/0.5.9?label=Facade%20API)](https://docs.rs/rvoip/0.5.9/rvoip/)
-[![SIP API](https://img.shields.io/docsrs/rvoip-sip/0.5.9?label=SIP%20API)](https://docs.rs/rvoip-sip/0.5.9/rvoip_sip/)
+[![rvoip](https://img.shields.io/crates/v/rvoip.svg?label=rvoip&release=0.5.11)](https://crates.io/crates/rvoip/0.5.11)
+[![rvoip-sip](https://img.shields.io/crates/v/rvoip-sip.svg?label=rvoip-sip&release=0.5.11)](https://crates.io/crates/rvoip-sip/0.5.11)
+[![Facade API](https://img.shields.io/docsrs/rvoip/0.5.11?label=Facade%20API)](https://docs.rs/rvoip/0.5.11/rvoip/)
+[![SIP API](https://img.shields.io/docsrs/rvoip-sip/0.5.11?label=SIP%20API)](https://docs.rs/rvoip-sip/0.5.11/rvoip_sip/)
 
 [**Five-minute start**](#five-minute-start) · [**For carriers**](docs/CARRIERS.md) · [**Which crate?**](#you-need-one-crate) · [**Pick a path**](#pick-your-path) · [**How it fits together**](#how-it-fits-together) · [**What ships**](#what-ships-today) · [**Interop evidence**](#sip-interoperability-and-release-evidence) · [**Changes**](CHANGELOG.md) · [**Upgrading from 0.3**](docs/MIGRATING_0.4.md)
 
@@ -71,7 +71,7 @@ Full method and per-trial data: [RFC 7501/7502 benchmark report](crates/sip/rvoi
 
 ```toml
 [dependencies]
-rvoip-sip = "0.5.9"
+rvoip-sip = "0.5.11"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -131,7 +131,7 @@ IVR, a B2BUA, then browser and voice-AI gateways.
 
 ## You need one crate
 
-The workspace contains 47 crates. You import **one** of them; it pulls in
+The workspace publishes 50 crates. You import **one** of them; it pulls in
 everything it needs. The rest are internal layers you never name in your own
 `Cargo.toml`.
 
@@ -145,6 +145,7 @@ everything it needs. The rest are internal layers you never name in your own
 | Amazon Connect A2A callers bridged to an external agent | [`rvoip-amazon-a2a`](crates/extensions/rvoip-amazon-a2a) | — |
 | SIP calls delivered to Amazon Connect agents | [`rvoip-amazon-connect`](crates/webrtc/rvoip-amazon-connect) | — |
 | Media fan-out over Media over QUIC | [`rvoip-moq`](crates/moq/rvoip-moq) | — |
+| Tests for your own adapter, media code or store backend (dev-dependency) | [`rvoip-testkit`](crates/tools/rvoip-testkit) | — |
 
 Two shortcuts:
 
@@ -251,7 +252,7 @@ and Opus behind Cargo features. The full surface is documented in the
 runs SIP, WebRTC, and UCTP listeners on the shared `Orchestrator`:
 
 ```toml
-rvoip = { version = "0.5.9", features = ["app"] }
+rvoip = { version = "0.5.11", features = ["app"] }
 ```
 
 ```rust,no_run
@@ -443,7 +444,7 @@ RTP-over-QUIC has shipped.
 
 ## Extensions
 
-All 14 extension crates ship at `0.5.9`. They stay optional so protocol
+All 14 extension crates ship at `0.5.11`. They stay optional so protocol
 crates depend on provider contracts, never on a deployment backend.
 
 | Group | Extensions | Available capability |
@@ -459,10 +460,10 @@ identity surface; `vapi` and `sip-stir-shaken` are their own facade features;
 everything else is a direct dependency.
 
 ```toml
-rvoip = { version = "0.5.9", features = ["sip", "vapi", "sip-stir-shaken"] }
-rvoip-keycloak = "0.5.9"
-rvoip-redis = "0.5.9"
-rvoip-audit = "0.5.9"
+rvoip = { version = "0.5.11", features = ["sip", "vapi", "sip-stir-shaken"] }
+rvoip-keycloak = "0.5.11"
+rvoip-redis = "0.5.11"
+rvoip-audit = "0.5.11"
 ```
 
 The contracts they implement live in
@@ -529,10 +530,10 @@ report if a required peer is missing, skipped, ambiguous, unpinned, or failing.
 | **Kamailio** | RFC 3261 transaction-stateful proxy interoperability | Digest-pinned peer, both hop orders, UDP/TCP/TLS, packet assertions, verified TLS evidence, and post-retention cleanup |
 | **OpenSIPS** | RFC 3261 transaction-stateful proxy interoperability | Digest-pinned peer, both hop orders, UDP/TCP/TLS, packet assertions, verified TLS evidence, and post-retention cleanup |
 
-The 0.5.9 release uses the shorter patch profile: regular unit, integration,
+The 0.5.11 release uses the shorter patch profile: regular unit, integration,
 regression, example, and doc tests, including TURN/ICE checks. Benchmarks and
 extended external interoperability were not rerun. See the
-[0.5.9 release notes](docs/release/RELEASE_NOTES_NEXT.md) and the
+[0.5.11 release notes](docs/release/RELEASE_NOTES_NEXT.md) and the
 [release's qualification attachments](https://github.com/eisenzopf/rvoip/releases/tag/v0.5.1)
 for exact commands, results, and scope.
 
@@ -603,6 +604,6 @@ Licensed under the [MIT License](LICENSE).
 
 ---
 
-**Built in Rust** · [Facade API](https://docs.rs/rvoip/0.5.9/rvoip/) · [SIP API](https://docs.rs/rvoip-sip/0.5.9/rvoip_sip/) · [Examples](examples/) · [Issues](https://github.com/eisenzopf/rvoip/issues) · [Discussions](https://github.com/eisenzopf/rvoip/discussions)
+**Built in Rust** · [Facade API](https://docs.rs/rvoip/0.5.11/rvoip/) · [SIP API](https://docs.rs/rvoip-sip/0.5.11/rvoip_sip/) · [Examples](examples/) · [Issues](https://github.com/eisenzopf/rvoip/issues) · [Discussions](https://github.com/eisenzopf/rvoip/discussions)
 
 </div>
